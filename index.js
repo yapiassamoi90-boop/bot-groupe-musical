@@ -31,7 +31,7 @@ const MAX_GROUP_MEMORY = 120;
 const AUTH_DIR = process.env.AUTH_DIR || './auth_info';
 const TIME_ZONE = 'Africa/Abidjan';
 const COTISATION_MENSUELLE = 400;
-const OBJECTIF_DECEMBRE = 1200; // Octobre + Novembre + Décembre (3 x 400 FCFA)
+const MOIS_DEBUT_COTISATION = { year: 2026, month: 10 }; // Début octobre 2026, sans date de fin
 const WATCHDOG_INTERVAL_MS = 45000;
 const STALE_CONNECTION_MS = 180000;
 
@@ -159,6 +159,23 @@ function obtenirDateAbidjan(date = new Date()) {
     minute: '2-digit',
     second: '2-digit'
   }).format(date);
+}
+
+function obtenirMoisAnneeAbidjan(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('fr-FR', {
+    timeZone: TIME_ZONE,
+    month: '2-digit',
+    year: 'numeric'
+  }).formatToParts(date);
+  const month = Number(parts.find(p => p.type === 'month')?.value || 10);
+  const year = Number(parts.find(p => p.type === 'year')?.value || 2026);
+  return { year, month };
+}
+
+function calculerMoisAttendusDepuisDebut(date = new Date()) {
+  const { year, month } = obtenirMoisAnneeAbidjan(date);
+  const ecartMois = (year - MOIS_DEBUT_COTISATION.year) * 12 + (month - MOIS_DEBUT_COTISATION.month) + 1;
+  return Math.max(1, ecartMois);
 }
 
 function obtenirMessageReel(message) {
@@ -429,7 +446,7 @@ async function getCotisationsReport() {
       '',
       ...lignes,
       '',
-      '💡 Merci pour votre fidélité ! 🙏✨'
+      '💡 Cotisation continue (400 FCFA / mois depuis oct. 2026). Merci pour votre fidélité ! 🙏✨'
     ].join('\n');
   } catch {
     return '❌ Erreur récupération cotisations.';
@@ -456,6 +473,10 @@ async function getStatutsCotisationsReport() {
       }
     });
 
+    const maintenant = new Date();
+    const moisAttendusADate = calculerMoisAttendusDepuisDebut(maintenant);
+    const attenduADate = moisAttendusADate * COTISATION_MENSUELLE;
+
     const aJour = [];
     const enRetardPartiel = [];
     const rienDonne = [];
@@ -475,15 +496,17 @@ async function getStatutsCotisationsReport() {
       }
 
       const moisCouverts = Math.floor(total / COTISATION_MENSUELLE);
-      const restePourObjectif = Math.max(0, OBJECTIF_DECEMBRE - total);
+      const restePourDate = Math.max(0, attenduADate - total);
+      const avanceFCFA = Math.max(0, total - attenduADate);
       const dernierePaie = listeVersements.length ? listeVersements[listeVersements.length - 1] : 0;
       const montantSuggeré = dernierePaie >= COTISATION_MENSUELLE ? dernierePaie : COTISATION_MENSUELLE;
 
-      if (total >= OBJECTIF_DECEMBRE) {
+      if (total >= attenduADate) {
         aJour.push({
           membre,
           total,
           moisCouverts,
+          avanceFCFA,
           montantSuggeré
         });
       } else if (total > 0) {
@@ -491,13 +514,13 @@ async function getStatutsCotisationsReport() {
           membre,
           total,
           moisCouverts,
-          restePourObjectif,
+          restePourDate,
           montantSuggeré
         });
       } else {
         rienDonne.push({
           membre,
-          restePourObjectif: OBJECTIF_DECEMBRE,
+          restePourDate: attenduADate,
           montantSuggeré: COTISATION_MENSUELLE
         });
       }
@@ -517,9 +540,10 @@ async function getStatutsCotisationsReport() {
 
     const formaterFicheAJour = (x, idx) => {
       const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
+      const detailAvance = x.avanceFCFA > 0 ? ` | ✨ Avance : +${formaterMontant(x.avanceFCFA)} FCFA` : ' | ✅ À jour à date';
       return [
         `${puce} *${x.membre}*`,
-        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois) | 🔮 Prochaine paie : ~${formaterMontant(x.montantSuggeré)} FCFA`
+        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois couverts)${detailAvance} | 🔮 Prochaine paie : ~${formaterMontant(x.montantSuggeré)} FCFA`
       ].join('\n');
     };
 
@@ -527,7 +551,7 @@ async function getStatutsCotisationsReport() {
       const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
       return [
         `${puce} *${x.membre}*`,
-        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois) | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
+        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois couverts) | ⚠️ Manque à date : *${formaterMontant(x.restePourDate)} FCFA*`
       ].join('\n');
     };
 
@@ -535,22 +559,23 @@ async function getStatutsCotisationsReport() {
       const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
       return [
         `${puce} *${x.membre}*`,
-        `   └ Montant : *0 FCFA* | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
+        `   └ Montant : *0 FCFA* (0 mois couverts) | ⚠️ Manque à date : *${formaterMontant(x.restePourDate)} FCFA*`
       ].join('\n');
     };
 
     const lignes = [
-      '📋 *SUIVI DES COTISATIONS (400 FCFA / MOIS — OBJECTIF DÉC. : 1 200 FCFA)* 🪙',
-      `📌 *Objectif Oct–Déc :* ${formaterMontant(OBJECTIF_DECEMBRE)} FCFA  |  ⚠️ *En retard (< 1 200 FCFA) :* ${totalEnRetard}`,
+      '📋 *SUIVI DES COTISATIONS CONTINUES (400 FCFA / MOIS — DEPUIS OCT. 2026)* 🪙',
+      `📌 *Attendu à date (${moisAttendusADate} mois) :* ${formaterMontant(attenduADate)} FCFA  |  ⚠️ *En retard :* ${totalEnRetard}`,
+      '♾️ *Rythme :* 400 FCFA / mois (continue en 2027 et au-delà)',
       '',
       '━━━━━━━━━━━━━━━━━━━━',
-      `✅ *PERSONNES À JOUR (≥ 1 200 FCFA — ${aJourTries.length})*`,
+      `✅ *PERSONNES À JOUR (≥ ${formaterMontant(attenduADate)} FCFA — ${aJourTries.length})*`,
       '━━━━━━━━━━━━━━━━━━━━',
       '',
       ...(aJourTries.length ? aJourTries.map(formaterFicheAJour) : ['• Aucune']),
       '',
       '━━━━━━━━━━━━━━━━━━━━',
-      `🟡 *EN RETARD PARTIEL (< 1 200 FCFA — ${retardPartielTries.length})*`,
+      `🟡 *EN RETARD PARTIEL (< ${formaterMontant(attenduADate)} FCFA — ${retardPartielTries.length})*`,
       '━━━━━━━━━━━━━━━━━━━━',
       '',
       ...(retardPartielTries.length ? retardPartielTries.map(formaterFicheRetard) : ['• Aucune']),
@@ -585,6 +610,8 @@ async function getImpayesReport() {
       }
     });
 
+    const moisAttendusADate = calculerMoisAttendusDepuisDebut(new Date());
+    const attenduADate = moisAttendusADate * COTISATION_MENSUELLE;
     const enRetard = [];
 
     for (const membre of LISTE_OFFICIELLE_MEMBRES) {
@@ -599,11 +626,11 @@ async function getImpayesReport() {
         }
       }
 
-      if (total < OBJECTIF_DECEMBRE) {
+      if (total < attenduADate) {
         enRetard.push({
           membre,
           total,
-          manque: OBJECTIF_DECEMBRE - total
+          manque: attenduADate - total
         });
       }
     }
@@ -613,10 +640,10 @@ async function getImpayesReport() {
       (x) => x.membre
     );
 
-    if (tries.length === 0) return '🎉 Tout le monde a atteint les 1 200 FCFA !';
+    if (tries.length === 0) return `🎉 Tout le monde est à jour à date (${formaterMontant(attenduADate)} FCFA) !`;
 
     return [
-      '⏳ *PERSONNES EN RETARD (< 1 200 FCFA)* ⚠️',
+      `⏳ *PERSONNES EN RETARD (< ${formaterMontant(attenduADate)} FCFA — ${moisAttendusADate} mois)* ⚠️`,
       '',
       ...tries.map(
         (x, idx) =>
