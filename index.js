@@ -31,6 +31,7 @@ const MAX_GROUP_MEMORY = 120;
 const AUTH_DIR = process.env.AUTH_DIR || './auth_info';
 const TIME_ZONE = 'Africa/Abidjan';
 const COTISATION_PAR_DIMANCHE = 100;
+const DATE_DEBUT_COTISATIONS = process.env.DATE_DEBUT_COTISATIONS || '2026-10-04';
 const WATCHDOG_INTERVAL_MS = 45000;
 const STALE_CONNECTION_MS = 180000;
 
@@ -401,6 +402,17 @@ function obtenirProchainDimanche(refDate = new Date()) {
   return d;
 }
 
+function obtenirDebutReferenceCotisations(datePremiereTx = null) {
+  const configured = new Date(`${DATE_DEBUT_COTISATIONS}T23:59:59.999Z`);
+  if (!isNaN(configured.getTime())) {
+    return obtenirProchainDimanche(configured);
+  }
+  if (datePremiereTx && !isNaN(datePremiereTx.getTime())) {
+    return obtenirProchainDimanche(datePremiereTx);
+  }
+  return obtenirProchainDimanche(new Date());
+}
+
 function formaterDateCourte(dateObj) {
   return new Intl.DateTimeFormat('fr-FR', {
     timeZone: TIME_ZONE,
@@ -494,7 +506,7 @@ async function getStatutsCotisationsReport() {
 
     const maintenant = new Date();
     const prochainDimanche = obtenirProchainDimanche(maintenant);
-    const baseDebut = datePremiereTx ? obtenirProchainDimanche(datePremiereTx) : prochainDimanche;
+    const baseDebut = obtenirDebutReferenceCotisations(datePremiereTx);
 
     const aJour = [];
     const nonAJour = [];
@@ -518,17 +530,18 @@ async function getStatutsCotisationsReport() {
       const paidUntilDoc = paidUntilParCle.get(cleMembre);
 
       let dateFinCouverture = null;
-      if (paidUntilDoc) {
-        dateFinCouverture = paidUntilDoc;
-      } else if (dimanchesCouverts > 0) {
+      if (dimanchesCouverts > 0) {
         dateFinCouverture = new Date(baseDebut);
         dateFinCouverture.setDate(dateFinCouverture.getDate() + (dimanchesCouverts - 1) * 7);
         dateFinCouverture.setHours(23, 59, 59, 999);
+        if (paidUntilDoc && paidUntilDoc > dateFinCouverture) {
+          dateFinCouverture = paidUntilDoc;
+        }
+      } else if (paidUntilDoc) {
+        dateFinCouverture = paidUntilDoc;
       }
 
-      const estAJour =
-        (dateFinCouverture && dateFinCouverture >= maintenant) ||
-        (dateFinCouverture && dateFinCouverture >= prochainDimanche);
+      const estAJour = Boolean(dateFinCouverture && dateFinCouverture >= prochainDimanche);
 
       const dernierePaie = listeVersements.length ? listeVersements[listeVersements.length - 1] : 0;
       const montantPredits = dernierePaie >= 400 ? dernierePaie : COTISATION_PAR_DIMANCHE;
@@ -548,19 +561,17 @@ async function getStatutsCotisationsReport() {
           montantPredits
         });
       } else if (total > 0) {
-        const dateRelance = obtenirProchainDimanche(maintenant);
         nonAJour.push({
           membre,
           total,
           dimanchesCouverts,
-          prochaineDate: formaterDateCourte(dateRelance),
+          prochaineDate: formaterDateCourte(prochainDimanche),
           montantPredits
         });
       } else {
-        const dateRelance = obtenirProchainDimanche(maintenant);
         rienDonne.push({
           membre,
-          prochaineDate: formaterDateCourte(dateRelance),
+          prochaineDate: formaterDateCourte(prochainDimanche),
           montantPredits: COTISATION_PAR_DIMANCHE
         });
       }
