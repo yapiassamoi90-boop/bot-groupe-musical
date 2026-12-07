@@ -30,8 +30,8 @@ const MAX_CONVERSATIONS = 500;
 const MAX_GROUP_MEMORY = 120;
 const AUTH_DIR = process.env.AUTH_DIR || './auth_info';
 const TIME_ZONE = 'Africa/Abidjan';
-const COTISATION_PAR_DIMANCHE = 100;
-const DATE_DEBUT_COTISATIONS = process.env.DATE_DEBUT_COTISATIONS || '2026-10-04';
+const COTISATION_MENSUELLE = 400;
+const OBJECTIF_DECEMBRE = 1200; // Octobre + Novembre + Décembre (3 x 400 FCFA)
 const WATCHDOG_INTERVAL_MS = 45000;
 const STALE_CONNECTION_MS = 180000;
 
@@ -393,35 +393,6 @@ function placerJoannaEnTete(liste, getNomFn = (x) => x.nom) {
   return [...joannaItems, ...autresItems];
 }
 
-function obtenirProchainDimanche(refDate = new Date()) {
-  const d = new Date(refDate);
-  d.setHours(23, 59, 59, 999);
-  const jour = d.getDay(); // 0 = Dimanche
-  const delta = jour === 0 ? 0 : 7 - jour;
-  d.setDate(d.getDate() + delta);
-  return d;
-}
-
-function obtenirDebutReferenceCotisations(datePremiereTx = null) {
-  const configured = new Date(`${DATE_DEBUT_COTISATIONS}T23:59:59.999Z`);
-  if (!isNaN(configured.getTime())) {
-    return obtenirProchainDimanche(configured);
-  }
-  if (datePremiereTx && !isNaN(datePremiereTx.getTime())) {
-    return obtenirProchainDimanche(datePremiereTx);
-  }
-  return obtenirProchainDimanche(new Date());
-}
-
-function formaterDateCourte(dateObj) {
-  return new Intl.DateTimeFormat('fr-FR', {
-    timeZone: TIME_ZONE,
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric'
-  }).format(dateObj);
-}
-
 async function getCotisationsReport() {
   if (!db) return '⚠️ Firebase indisponible.';
   try {
@@ -462,14 +433,10 @@ async function getCotisationsReport() {
 async function getStatutsCotisationsReport() {
   if (!db) return '⚠️ Firebase indisponible.';
   try {
-    const [txSnap, membersSnap] = await Promise.all([
-      db.collection('transactions').get(),
-      db.collection('members').get()
-    ]);
+    const txSnap = await db.collection('transactions').get();
 
     const totauxParCle = new Map();
     const montantsParMembre = new Map();
-    let datePremiereTx = null;
 
     txSnap.docs.forEach((doc) => {
       const data = doc.data();
@@ -481,35 +448,10 @@ async function getStatutsCotisationsReport() {
         if (!montantsParMembre.has(cle)) montantsParMembre.set(cle, []);
         montantsParMembre.get(cle).push(montant);
       }
-      const rawDate = data.timestamp || data.date || data.createdAt;
-      if (rawDate) {
-        const parsed = rawDate?.toDate ? rawDate.toDate() : new Date(rawDate);
-        if (!isNaN(parsed.getTime())) {
-          if (!datePremiereTx || parsed < datePremiereTx) {
-            datePremiereTx = parsed;
-          }
-        }
-      }
     });
-
-    const paidUntilParCle = new Map();
-    membersSnap.docs.forEach((doc) => {
-      const data = doc.data();
-      const cle = normaliserNom(data.name || data.nom || '');
-      if (cle && data.paidUntil) {
-        const dt = new Date(data.paidUntil);
-        if (!isNaN(dt.getTime())) {
-          paidUntilParCle.set(cle, dt);
-        }
-      }
-    });
-
-    const maintenant = new Date();
-    const prochainDimanche = obtenirProchainDimanche(maintenant);
-    const baseDebut = obtenirDebutReferenceCotisations(datePremiereTx);
 
     const aJour = [];
-    const nonAJour = [];
+    const enRetardPartiel = [];
     const rienDonne = [];
 
     for (const membre of LISTE_OFFICIELLE_MEMBRES) {
@@ -526,53 +468,31 @@ async function getStatutsCotisationsReport() {
         }
       }
 
-      const dimanchesCouverts = Math.floor(total / COTISATION_PAR_DIMANCHE);
-      const paidUntilDoc = paidUntilParCle.get(cleMembre);
-
-      let dateFinCouverture = null;
-      if (dimanchesCouverts > 0) {
-        dateFinCouverture = new Date(baseDebut);
-        dateFinCouverture.setDate(dateFinCouverture.getDate() + (dimanchesCouverts - 1) * 7);
-        dateFinCouverture.setHours(23, 59, 59, 999);
-        if (paidUntilDoc && paidUntilDoc > dateFinCouverture) {
-          dateFinCouverture = paidUntilDoc;
-        }
-      } else if (paidUntilDoc) {
-        dateFinCouverture = paidUntilDoc;
-      }
-
-      const estAJour = Boolean(dateFinCouverture && dateFinCouverture >= prochainDimanche);
-
+      const moisCouverts = Math.floor(total / COTISATION_MENSUELLE);
+      const restePourObjectif = Math.max(0, OBJECTIF_DECEMBRE - total);
       const dernierePaie = listeVersements.length ? listeVersements[listeVersements.length - 1] : 0;
-      const montantPredits = dernierePaie >= 400 ? dernierePaie : COTISATION_PAR_DIMANCHE;
+      const montantSuggeré = dernierePaie >= COTISATION_MENSUELLE ? dernierePaie : COTISATION_MENSUELLE;
 
-      const baseProchaine = new Date(
-        dateFinCouverture && dateFinCouverture >= maintenant ? dateFinCouverture : maintenant
-      );
-      baseProchaine.setDate(baseProchaine.getDate() + 7);
-      const prochainePaieDimanche = obtenirProchainDimanche(baseProchaine);
-
-      if (estAJour) {
+      if (total >= OBJECTIF_DECEMBRE) {
         aJour.push({
           membre,
           total,
-          dimanchesCouverts,
-          prochaineDate: formaterDateCourte(prochainePaieDimanche),
-          montantPredits
+          moisCouverts,
+          montantSuggeré
         });
       } else if (total > 0) {
-        nonAJour.push({
+        enRetardPartiel.push({
           membre,
           total,
-          dimanchesCouverts,
-          prochaineDate: formaterDateCourte(prochainDimanche),
-          montantPredits
+          moisCouverts,
+          restePourObjectif,
+          montantSuggeré
         });
       } else {
         rienDonne.push({
           membre,
-          prochaineDate: formaterDateCourte(prochainDimanche),
-          montantPredits: COTISATION_PAR_DIMANCHE
+          restePourObjectif: OBJECTIF_DECEMBRE,
+          montantSuggeré: COTISATION_MENSUELLE
         });
       }
     }
@@ -581,37 +501,39 @@ async function getStatutsCotisationsReport() {
       aJour.sort((a, b) => b.total - a.total),
       (x) => x.membre
     );
-    const nonAJourTries = placerJoannaEnTete(
-      nonAJour.sort((a, b) => b.total - a.total),
+    const retardPartielTries = placerJoannaEnTete(
+      enRetardPartiel.sort((a, b) => b.total - a.total),
       (x) => x.membre
     );
     const rienDonneTries = placerJoannaEnTete(rienDonne, (x) => x.membre);
 
+    const totalEnRetard = retardPartielTries.length + rienDonneTries.length;
+
     const lignes = [
-      '📋 *SUIVI DES COTISATIONS (100 FCFA / DIMANCHE)* 🪙',
-      `🗓️ *Prochain dimanche :* ${formaterDateCourte(prochainDimanche)}`,
+      '📋 *SUIVI DES COTISATIONS (400 FCFA / MOIS — OBJECTIF DÉC. : 1 200 FCFA)* 🪙',
+      `📌 *Objectif Oct–Déc :* ${formaterMontant(OBJECTIF_DECEMBRE)} FCFA | *En retard (< 1 200 FCFA) :* ${totalEnRetard}`,
       '',
-      `✅ *PERSONNES À JOUR (${aJourTries.length})* :`,
+      `✅ *PERSONNES À JOUR (≥ 1 200 FCFA — ${aJourTries.length})* :`,
       ...(aJourTries.length
         ? aJourTries.map(
             (x, idx) =>
-              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (${x.dimanchesCouverts} dim.) | 🔮 Prochaine paie : *${x.prochaineDate}* (~${formaterMontant(x.montantPredits)} FCFA)`
+              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (${x.moisCouverts} mois) | 🔮 Prochaine paie : ~${formaterMontant(x.montantSuggeré)} FCFA`
           )
         : ['• Aucune']),
       '',
-      `🟡 *PERSONNES NON À JOUR (${nonAJourTries.length})* :`,
-      ...(nonAJourTries.length
-        ? nonAJourTries.map(
+      `🟡 *EN RETARD PARTIEL (< 1 200 FCFA — ${retardPartielTries.length})* :`,
+      ...(retardPartielTries.length
+        ? retardPartielTries.map(
             (x, idx) =>
-              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (${x.dimanchesCouverts} dim.) | 🔮 Paie prévue : *${x.prochaineDate}* (~${formaterMontant(x.montantPredits)} FCFA)`
+              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (${x.moisCouverts} mois) | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
           )
         : ['• Aucune']),
       '',
-      `🔴 *PERSONNES QUI N'ONT ENCORE RIEN DONNÉ (${rienDonneTries.length})* :`,
+      `🔴 *RIEN DONNÉ (0 FCFA — ${rienDonneTries.length})* :`,
       ...(rienDonneTries.length
         ? rienDonneTries.map(
             (x, idx) =>
-              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — 0 FCFA | 🔮 Paie prévue : *${x.prochaineDate}* (${formaterMontant(x.montantPredits)} FCFA)`
+              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — 0 FCFA | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
           )
         : ['• Aucune'])
     ];
@@ -619,35 +541,65 @@ async function getStatutsCotisationsReport() {
     return lignes.join('\n');
   } catch (err) {
     console.error('Erreur getStatutsCotisationsReport :', err);
-    return '❌ Erreur calcul des statuts et prédictions.';
+    return '❌ Erreur calcul des statuts.';
   }
 }
 
 async function getImpayesReport() {
   if (!db) return '⚠️ Firebase indisponible.';
   try {
-    const snapshot = await db.collection('transactions').get();
-    const payeursSet = new Set();
-    snapshot.docs.forEach(doc => {
-      const nom = obtenirNomTransaction(doc.data());
-      if (nom) payeursSet.add(normaliserNom(nom));
+    const txSnap = await db.collection('transactions').get();
+    const totauxParCle = new Map();
+
+    txSnap.docs.forEach((doc) => {
+      const data = doc.data();
+      const nom = obtenirNomTransaction(data);
+      const montant = obtenirMontantTransaction(data);
+      const cle = normaliserNom(nom);
+      if (cle) {
+        totauxParCle.set(cle, (totauxParCle.get(cle) || 0) + montant);
+      }
     });
 
-    const impayes = placerJoannaEnTete(
-      LISTE_OFFICIELLE_MEMBRES.filter(membre => {
-        const nomMembre = normaliserNom(membre);
-        return !Array.from(payeursSet).some(payeur => payeur.includes(nomMembre) || nomMembre.includes(payeur));
-      }),
-      (m) => m
+    const enRetard = [];
+
+    for (const membre of LISTE_OFFICIELLE_MEMBRES) {
+      const cleMembre = normaliserNom(membre);
+      let total = totauxParCle.get(cleMembre) || 0;
+
+      if (total === 0) {
+        for (const [cleTx, val] of totauxParCle.entries()) {
+          if (cleTx.includes(cleMembre) || cleMembre.includes(cleTx)) {
+            total += val;
+          }
+        }
+      }
+
+      if (total < OBJECTIF_DECEMBRE) {
+        enRetard.push({
+          membre,
+          total,
+          manque: OBJECTIF_DECEMBRE - total
+        });
+      }
+    }
+
+    const tries = placerJoannaEnTete(
+      enRetard.sort((a, b) => b.total - a.total),
+      (x) => x.membre
     );
 
-    if (impayes.length === 0) return '🎉 Tout le monde a payé sa cotisation !';
+    if (tries.length === 0) return '🎉 Tout le monde a atteint les 1 200 FCFA !';
+
     return [
-      '⏳ *PERSONNES EN RETARD (IMPAYÉS)* ⚠️',
+      '⏳ *PERSONNES EN RETARD (< 1 200 FCFA)* ⚠️',
       '',
-      ...impayes.map((m, idx) => `${idx === 0 && estJoanna(m) ? '🥇' : '❌'} *${m}*`),
+      ...tries.map(
+        (x, idx) =>
+          `${idx === 0 && estJoanna(x.membre) ? '🥇' : '❌'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (manque *${formaterMontant(x.manque)} FCFA*)`
+      ),
       '',
-      `Total : ${impayes.length} personne(s)`
+      `Total en retard : ${tries.length} personne(s)`
     ].join('\n');
   } catch {
     return '❌ Erreur rapport retards.';
