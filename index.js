@@ -424,7 +424,13 @@ async function getCotisationsReport() {
     classement.push(...autres);
 
     const lignes = classement.map((item, index) => `${index === 0 ? '🥇' : '✅'} *${item.nom}* : *${formaterMontant(item.total)} FCFA*`);
-    return ['📊 *TOTAL DES COTISATIONS PAR MEMBRE* 🪙', '', ...lignes, '', '💡 Merci pour votre fidélité ! 🙏✨'].join('\n');
+    return [
+      '📊 *TOTAL DES COTISATIONS PAR MEMBRE* 🪙',
+      '',
+      ...lignes,
+      '',
+      '💡 Merci pour votre fidélité ! 🙏✨'
+    ].join('\n');
   } catch {
     return '❌ Erreur récupération cotisations.';
   }
@@ -509,36 +515,54 @@ async function getStatutsCotisationsReport() {
 
     const totalEnRetard = retardPartielTries.length + rienDonneTries.length;
 
+    const formaterFicheAJour = (x, idx) => {
+      const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
+      return [
+        `${puce} *${x.membre}*`,
+        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois) | 🔮 Prochaine paie : ~${formaterMontant(x.montantSuggeré)} FCFA`
+      ].join('\n');
+    };
+
+    const formaterFicheRetard = (x, idx) => {
+      const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
+      return [
+        `${puce} *${x.membre}*`,
+        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois) | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
+      ].join('\n');
+    };
+
+    const formaterFicheRien = (x, idx) => {
+      const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
+      return [
+        `${puce} *${x.membre}*`,
+        `   └ Montant : *0 FCFA* | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
+      ].join('\n');
+    };
+
     const lignes = [
       '📋 *SUIVI DES COTISATIONS (400 FCFA / MOIS — OBJECTIF DÉC. : 1 200 FCFA)* 🪙',
-      `📌 *Objectif Oct–Déc :* ${formaterMontant(OBJECTIF_DECEMBRE)} FCFA | *En retard (< 1 200 FCFA) :* ${totalEnRetard}`,
+      `📌 *Objectif Oct–Déc :* ${formaterMontant(OBJECTIF_DECEMBRE)} FCFA  |  ⚠️ *En retard (< 1 200 FCFA) :* ${totalEnRetard}`,
       '',
-      `✅ *PERSONNES À JOUR (≥ 1 200 FCFA — ${aJourTries.length})* :`,
-      ...(aJourTries.length
-        ? aJourTries.map(
-            (x, idx) =>
-              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (${x.moisCouverts} mois) | 🔮 Prochaine paie : ~${formaterMontant(x.montantSuggeré)} FCFA`
-          )
-        : ['• Aucune']),
+      '━━━━━━━━━━━━━━━━━━━━',
+      `✅ *PERSONNES À JOUR (≥ 1 200 FCFA — ${aJourTries.length})*`,
+      '━━━━━━━━━━━━━━━━━━━━',
       '',
-      `🟡 *EN RETARD PARTIEL (< 1 200 FCFA — ${retardPartielTries.length})* :`,
-      ...(retardPartielTries.length
-        ? retardPartielTries.map(
-            (x, idx) =>
-              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (${x.moisCouverts} mois) | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
-          )
-        : ['• Aucune']),
+      ...(aJourTries.length ? aJourTries.map(formaterFicheAJour) : ['• Aucune']),
       '',
-      `🔴 *RIEN DONNÉ (0 FCFA — ${rienDonneTries.length})* :`,
-      ...(rienDonneTries.length
-        ? rienDonneTries.map(
-            (x, idx) =>
-              `${idx === 0 && estJoanna(x.membre) ? '🥇' : '•'} *${x.membre}* — 0 FCFA | ⚠️ Manque : *${formaterMontant(x.restePourObjectif)} FCFA*`
-          )
-        : ['• Aucune'])
+      '━━━━━━━━━━━━━━━━━━━━',
+      `🟡 *EN RETARD PARTIEL (< 1 200 FCFA — ${retardPartielTries.length})*`,
+      '━━━━━━━━━━━━━━━━━━━━',
+      '',
+      ...(retardPartielTries.length ? retardPartielTries.map(formaterFicheRetard) : ['• Aucune']),
+      '',
+      '━━━━━━━━━━━━━━━━━━━━',
+      `🔴 *RIEN DONNÉ (0 FCFA — ${rienDonneTries.length})*`,
+      '━━━━━━━━━━━━━━━━━━━━',
+      '',
+      ...(rienDonneTries.length ? rienDonneTries.map(formaterFicheRien) : ['• Aucune'])
     ];
 
-    return lignes.join('\n');
+    return lignes.join('\n').replace(/\n{3,}/g, '\n\n');
   } catch (err) {
     console.error('Erreur getStatutsCotisationsReport :', err);
     return '❌ Erreur calcul des statuts.';
