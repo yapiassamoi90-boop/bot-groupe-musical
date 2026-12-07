@@ -218,6 +218,10 @@ function obtenirConversationId(message) {
 }
 function obtenirJid(message) { return message?.key?.remoteJid || ''; }
 
+function contientNomBot(texte = '') {
+  return /\b(h[\s-]?bot|bot)\b/i.test(String(texte || ''));
+}
+
 function estMentionBot(texte = '', message = null) {
   const contenu = message ? obtenirMessageReel(message) : {};
   const mentionedJids =
@@ -231,8 +235,15 @@ function estMentionBot(texte = '', message = null) {
     ? mentionedJids.some((jid) => String(jid).includes(botNumero))
     : false;
 
-  const mentionneParNom = /\b(@?bot|@?h-?bot)\b/i.test(String(texte || ''));
-  return mentionneParJid || mentionneParNom;
+  return mentionneParJid || contientNomBot(texte);
+}
+
+function retirerNomBot(texte = '') {
+  return String(texte || '')
+    .replace(/@?(h[\s-]?bot|bot)\b/gi, '')
+    .replace(/^[\s,.:;!?-]+|[\s,.:;!?-]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 function estMessageAudio(message) {
@@ -309,15 +320,52 @@ async function transcrireAudio(buffer) {
   return typeof resultat === 'string' ? resultat : resultat.text || '';
 }
 
-async function genererAudioElevenLabs(texte) {
-  const texteNettoye = nettoyerTexte(texte)
+function decouperTexteVocal(texte = '', maxLen = 220) {
+  const propre = nettoyerTexte(texte)
     .replace(/[*_#`~>]/g, '')
-    .slice(0, 250);
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!propre) return [];
+  const morceaux = [];
+  const phrases = propre.match(/[^.!?]+[.!?]?/g) || [propre];
+  let courant = '';
+  for (const phrase of phrases) {
+    const p = phrase.trim();
+    if (!p) continue;
+    if (p.length > maxLen) {
+      if (courant) { morceaux.push(courant); courant = ''; }
+      for (let i = 0; i < p.length; i += maxLen) {
+        morceaux.push(p.slice(i, i + maxLen).trim());
+      }
+      continue;
+    }
+    const candidat = courant ? `${courant} ${p}` : p;
+    if (candidat.length <= maxLen) {
+      courant = candidat;
+    } else {
+      morceaux.push(courant);
+      courant = p;
+    }
+  }
+  if (courant) morceaux.push(courant);
+  return morceaux.slice(0, 6);
+}
 
-  const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(texteNettoye)}&tl=fr&client=gtx`;
-  const reponse = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } });
-  if (!reponse.ok) throw new Error('Erreur TTS réseau');
-  return Buffer.from(await reponse.arrayBuffer());
+async function genererAudioMp3(texte) {
+  const segments = decouperTexteVocal(texte, 220);
+  if (!segments.length) throw new Error('Texte vocal vide');
+
+  const buffersMp3 = [];
+  for (const segment of segments) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(segment)}&tl=fr&client=gtx`;
+    const reponse = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+    });
+    if (!reponse.ok) throw new Error('Erreur TTS réseau');
+    buffersMp3.push(Buffer.from(await reponse.arrayBuffer()));
+  }
+
+  return Buffer.concat(buffersMp3);
 }
 
 async function convertirMp3EnOgg(mp3Buffer) {
@@ -327,8 +375,18 @@ async function convertirMp3EnOgg(mp3Buffer) {
   try {
     await fs.writeFile(mp3Path, mp3Buffer);
     await new Promise((resolve, reject) => {
-      const proc = spawn(ffmpegPath, ['-y', '-i', mp3Path, '-vn', '-ac', '1', '-ar', '48000', '-c:a', 'libopus', '-b:a', '32k', '-f', 'ogg', oggPath]);
-      proc.on('close', code => code === 0 ? resolve() : reject());
+      const proc = spawn(ffmpegPath, [
+        '-y',
+        '-i', mp3Path,
+        '-vn',
+        '-ac', '1',
+        '-ar', '48000',
+        '-c:a', 'libopus',
+        '-b:a', '32k',
+        '-f', 'ogg',
+        oggPath
+      ]);
+      proc.on('close', code => (code === 0 ? resolve() : reject(new Error(`ffmpeg code ${code}`))));
     });
     return await fs.readFile(oggPath);
   } finally {
@@ -337,15 +395,24 @@ async function convertirMp3EnOgg(mp3Buffer) {
 }
 
 async function envoyerReponseVocale(jid, texte, messageOriginal = null) {
-  if (!VOICE_REPLY_ENABLED) return envoyerReponse(jid, texte, messageOriginal);
+  if (!sock || !whatsappConnected) return false;
+  if (!VOICE_REPLY_ENABLED) {
+    return envoyerReponse(jid, texte, messageOriginal);
+  }
   try {
-    const mp3 = await genererAudioElevenLabs(texte);
+    const mp3 = await genererAudioMp3(texte);
     const ogg = await convertirMp3EnOgg(mp3);
-    await sock.sendMessage(jid, { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true, quoted: messageOriginal });
+    const options = messageOriginal?.key ? { quoted: messageOriginal } : {};
+    await sock.sendMessage(jid, {
+      audio: ogg,
+      mimetype: 'audio/ogg; codecs=opus',
+      ptt: true,
+      ...options
+    });
     return true;
   } catch (err) {
-    console.error('Erreur génération vocale, repli texte :', err.message);
-    return envoyerReponse(jid, texte, messageOriginal);
+    console.error('Erreur génération vocale :', err.message);
+    return envoyerReponse(jid, 'Désolé, je n’ai pas pu générer la réponse vocale pour le moment.', messageOriginal);
   }
 }
 
@@ -676,51 +743,53 @@ function getEtatConnexionReport() {
 
 let texteProgrammeMois = `⛪ *ÉGLISE DES ASSEMBLÉES DE DIEU ABOBO BELLEVILLE - TEMPLE LA RESTAURATION DIVINE*\n\n📅 *PROGRAMME NOVEMBRE ET DÉCEMBRE*\n\n🔴 *NOVEMBRE*\n• *01/11/26* : Adoration: Anne | Célébration: Nancy\n• *08/11/26* : Adoration: Joanne | Célébration: Mme M'Bro\n• *15/11/26* : Adoration: Nancy | Célébration: Anne\n• *22/11/26* : Adoration: Berenice | Célébration: Mme Diallo\n• *29/11/26* : Adoration: Mme M'Bro | Célébration: Marie Ange\n\n🟢 *DÉCEMBRE*\n• *06/12/26* : Adoration: Mme Diallo | Célébration: Berenice\n• *13/12/26* : Adoration: Nancy | Célébration: Joanne\n• *20/12/26* : Adoration: Marie Ange | Célébration: Mme Diallo\n• *27/12/26* : Adoration: Joanne | Célébration: Anne`;
 
-async function traiterCommande(jid, texte, message) {
+async function traiterCommande(jid, texte, message, reponseEnVocal = false) {
   const commande = extraireCommande(texte) || texte.trim().split(/\s+/)[0].toLowerCase();
+  const envoyer = (contenu) => (reponseEnVocal
+    ? envoyerReponseVocale(jid, contenu, message)
+    : envoyerReponse(jid, contenu, message));
+
   switch (commande) {
     case '!aide':
     case '!help':
-      await envoyerReponse(
-        jid,
-        `🤖 *COMMANDES HBOT*\n🆔 !id\n📡 !status / !etat\n🧠 !resetia\n📅 !programme\n🪙 !cotisation / !c\n📋 !statut / !bilan\n⚠️ !retard / !impayes\n🌅 !medit`,
-        message
+      await envoyer(
+        `🤖 *COMMANDES HBOT*\n🆔 !id\n📡 !status / !etat\n🧠 !resetia\n📅 !programme\n🪙 !cotisation / !c\n📋 !statut / !bilan\n⚠️ !retard / !impayes\n🌅 !medit`
       );
       return true;
     case '!id':
-      await envoyerReponse(jid, `🆔 ID : ${jid}`, message);
+      await envoyer(`🆔 ID : ${jid}`);
       return true;
     case '!status':
     case '!etat':
-      await envoyerReponse(jid, getEtatConnexionReport(), message);
+      await envoyer(getEtatConnexionReport());
       return true;
     case '!resetia':
       reinitialiserHistorique(obtenirConversationId(message));
-      await envoyerReponse(jid, '🧠 Mémoire réinitialisée !', message);
+      await envoyer('🧠 Mémoire réinitialisée !');
       return true;
     case '!programme':
-      await envoyerReponse(jid, texteProgrammeMois, message);
+      await envoyer(texteProgrammeMois);
       return true;
     case '!cotisation':
     case '!cotisations':
     case '!c':
-      await envoyerReponse(jid, await getCotisationsReport(), message);
+      await envoyer(await getCotisationsReport());
       return true;
     case '!statut':
     case '!bilan':
-      await envoyerReponse(jid, await getStatutsCotisationsReport(), message);
+      await envoyer(await getStatutsCotisationsReport());
       return true;
     case '!retard':
     case '!impayes':
-      await envoyerReponse(jid, await getImpayesReport(), message);
+      await envoyer(await getImpayesReport());
       return true;
     case '!medit':
       try {
         const prompt = 'Génère une courte méditation biblique du matin. Un verset exact, explication simple, encouragement. Max 5 lignes.';
         const medit = await genererIA(prompt, 'meditation-matin');
-        await envoyerReponse(jid, '🌅 *MÉDITATION DU MATIN* 🙏\n\n' + medit + '\n\nExcellente journée ! ✨', message);
+        await envoyer('🌅 *MÉDITATION DU MATIN* 🙏\n\n' + medit + '\n\nExcellente journée ! ✨');
       } catch {
-        await envoyerReponse(jid, '❌ Erreur génération méditation.', message);
+        await envoyer('❌ Erreur génération méditation.');
       }
       return true;
     default:
@@ -739,13 +808,13 @@ async function traiterMessage(message) {
   const audio = estMessageAudio(message);
   const mention = estMentionBot(texte, message);
 
-  // Toute commande avec "!" s'exécute immédiatement (même dans le groupe sans mentionner le bot)
+  // Commande écrite avec "!" : exécution immédiate et réponse écrite
   if (!audio && texte && estCommande(texte)) {
-    await traiterCommande(jid, texte, message);
+    await traiterCommande(jid, texte, message, false);
     return;
   }
 
-  // En groupe : si le message écrit ne mentionne pas le bot, il reste inactif
+  // En groupe : un message écrit sans mention de HBOT reste en attente
   if (groupe && !audio && !mention) {
     if (texte) {
       await ajouterMemoireGroupe(jid, texte);
@@ -753,54 +822,63 @@ async function traiterMessage(message) {
     return;
   }
 
+  // Message vocal : transcrit l'audio et répond uniquement en vocal (si le groupe a bien appelé HBOT)
   if (audio) {
     try {
       const audioBuffer = await telechargerMedia(message, 'audio');
-      const transcription = await transcrireAudio(audioBuffer);
-      const mentionVocale = /\b(bot|h-?bot)\b/i.test(transcription || '');
+      const transcription = (await transcrireAudio(audioBuffer) || '').trim();
+      const appelVocalHbot = contientNomBot(transcription) || mention;
 
-      // En groupe : si le nom n'est ni écrit/tagué ni prononcé dans la transcription vocale, il reste inactif
-      if (groupe && !mention && !mentionVocale) {
+      // En groupe : attend d'entendre "Hbot" (ou mention) avant d'intervenir
+      if (groupe && !appelVocalHbot) {
         if (transcription) {
-          await ajouterMemoireGroupe(jid, `[Vocal ignoré] ${transcription}`);
+          await ajouterMemoireGroupe(jid, `[Vocal en attente] ${transcription}`);
         }
         return;
       }
 
-      const texteVocalNettoye = groupe
-        ? transcription.replace(/@?(h-?bot|bot)\b/gi, '').trim()
-        : transcription;
+      const texteVocalNettoye = retirerNomBot(transcription) || transcription;
 
-      if (estCommande(texteVocalNettoye || transcription)) {
-        await traiterCommande(jid, texteVocalNettoye || transcription, message);
+      if (estCommande(texteVocalNettoye)) {
+        await traiterCommande(jid, texteVocalNettoye, message, true);
+        return;
+      }
+
+      if (!texteVocalNettoye) {
+        await envoyerReponseVocale(jid, 'Oui, je t’écoute. Que puis-je faire pour toi ?', message);
         return;
       }
 
       const memoireGroupe = groupe ? await lireMemoireGroupe(jid) : [];
-      let question = texteVocalNettoye || transcription;
+      let question = texteVocalNettoye;
       if (memoireGroupe.length) {
         question += '\n\nContexte mémorisé :\n' + memoireGroupe.slice(-8).map((i) => `- ${i.text}`).join('\n');
       }
       const reponse = await genererIA(question, obtenirConversationId(message));
-      if (groupe) await ajouterMemoireGroupe(jid, `[Vocal @bot] ${transcription}`);
+      if (groupe) await ajouterMemoireGroupe(jid, `[Vocal Hbot] ${transcription}`);
       await envoyerReponseVocale(jid, reponse, message);
     } catch (err) {
       console.error('Erreur traitement vocal :', err);
-      await envoyerReponse(jid, '❌ Erreur traitement vocal.', message);
+      await envoyerReponseVocale(jid, 'Désolé, une erreur est survenue lors du traitement de ton vocal.', message);
     }
     return;
   }
 
+  // Message écrit : répond uniquement par écrit
   if (texte) {
-    const texteNettoye = groupe ? texte.replace(/@?(h-?bot|bot)\b/gi, '').trim() : texte;
+    const texteNettoye = groupe ? retirerNomBot(texte) : texte;
     if (estCommande(texteNettoye || texte)) {
-      await traiterCommande(jid, texteNettoye || texte, message);
+      await traiterCommande(jid, texteNettoye || texte, message, false);
       return;
     }
 
+    const questionFinale = groupe && !texteNettoye
+      ? 'Bonjour, oui je suis bien là. Comment puis-je t’aider ?'
+      : (texteNettoye || texte);
+
     const conversationId = obtenirConversationId(message);
     const memoireGroupe = groupe ? await lireMemoireGroupe(jid) : [];
-    let question = texteNettoye || texte;
+    let question = questionFinale;
     if (memoireGroupe.length) {
       question += '\n\nContexte mémorisé :\n' + memoireGroupe.slice(-8).map((i) => `- ${i.text}`).join('\n');
     }
