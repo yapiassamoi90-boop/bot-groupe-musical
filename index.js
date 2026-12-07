@@ -1,5 +1,4 @@
 import makeWASocket, {
-  useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   downloadContentFromMessage
@@ -32,6 +31,8 @@ const MAX_GROUP_MEMORY = 120;
 const AUTH_DIR = process.env.AUTH_DIR || './auth_info';
 const TIME_ZONE = 'Africa/Abidjan';
 const COTISATION_PAR_DIMANCHE = 100;
+const WATCHDOG_INTERVAL_MS = 45000;
+const STALE_CONNECTION_MS = 180000;
 
 let sock = null;
 let latestQR = null;
@@ -39,6 +40,9 @@ let qrDataURL = null;
 let whatsappConnected = false;
 let connexionEnCours = false;
 let connectionGeneration = 0;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let lastActivityAt = Date.now();
 const conversations = new Map();
 
 const LISTE_OFFICIELLE_MEMBRES = [
@@ -151,7 +155,8 @@ function obtenirDateAbidjan(date = new Date()) {
     month: '2-digit',
     year: 'numeric',
     hour: '2-digit',
-    minute: '2-digit'
+    minute: '2-digit',
+    second: '2-digit'
   }).format(date);
 }
 
@@ -178,7 +183,7 @@ function obtenirTexteMessage(message) {
 }
 
 function estCommande(texte = '') {
-  return /^!(aide|help|id|resetia|programme|cotisation|cotisations|c|setprogramme|retard|impayes|statut|bilan|medit)\b/i.test(texte.trim());
+  return /^!(aide|help|id|status|etat|resetia|programme|cotisation|cotisations|c|setprogramme|retard|impayes|statut|bilan|medit)\b/i.test(texte.trim());
 }
 
 function estMessageDeMoi(message) { return message?.key?.fromMe === true; }
@@ -633,6 +638,23 @@ async function getImpayesReport() {
   }
 }
 
+function getEtatConnexionReport() {
+  const etatWA = whatsappConnected ? '🟢 Connecté' : '🔴 Déconnecté';
+  const etatFB = db ? '🟢 Connecté' : '🔴 Indisponible';
+  const heureAbidjan = obtenirDateAbidjan(new Date());
+  const derniereAct = obtenirDateAbidjan(new Date(lastActivityAt));
+
+  return [
+    `📡 *ÉTAT DE CONNEXION ${BOT_NAME}*`,
+    '',
+    `• *WhatsApp :* ${etatWA}`,
+    `• *Tentatives de reconnexion :* ${reconnectAttempts}`,
+    `• *Firebase :* ${etatFB}`,
+    `• *Dernière activité :* ${derniereAct}`,
+    `• *Heure d'Abidjan :* ${heureAbidjan}`
+  ].join('\n');
+}
+
 let texteProgrammeMois = `⛪ *ÉGLISE DES ASSEMBLÉES DE DIEU ABOBO BELLEVILLE - TEMPLE LA RESTAURATION DIVINE*\n\n📅 *PROGRAMME NOVEMBRE ET DÉCEMBRE*\n\n🔴 *NOVEMBRE*\n• *01/11/26* : Adoration: Anne | Célébration: Nancy\n• *08/11/26* : Adoration: Joanne | Célébration: Mme M'Bro\n• *15/11/26* : Adoration: Nancy | Célébration: Anne\n• *22/11/26* : Adoration: Berenice | Célébration: Mme Diallo\n• *29/11/26* : Adoration: Mme M'Bro | Célébration: Marie Ange\n\n🟢 *DÉCEMBRE*\n• *06/12/26* : Adoration: Mme Diallo | Célébration: Berenice\n• *13/12/26* : Adoration: Nancy | Célébration: Joanne\n• *20/12/26* : Adoration: Marie Ange | Célébration: Mme Diallo\n• *27/12/26* : Adoration: Joanne | Célébration: Anne`;
 
 async function traiterCommande(jid, texte, message) {
@@ -642,12 +664,16 @@ async function traiterCommande(jid, texte, message) {
     case '!help':
       await envoyerReponse(
         jid,
-        `🤖 *COMMANDES HBOT*\n🆔 !id\n🧠 !resetia\n📅 !programme\n🪙 !cotisation / !c\n📋 !statut / !bilan\n⚠️ !retard / !impayes\n🌅 !medit`,
+        `🤖 *COMMANDES HBOT*\n🆔 !id\n📡 !status / !etat\n🧠 !resetia\n📅 !programme\n🪙 !cotisation / !c\n📋 !statut / !bilan\n⚠️ !retard / !impayes\n🌅 !medit`,
         message
       );
       return true;
     case '!id':
       await envoyerReponse(jid, `🆔 ID : ${jid}`, message);
+      return true;
+    case '!status':
+    case '!etat':
+      await envoyerReponse(jid, getEtatConnexionReport(), message);
       return true;
     case '!resetia':
       reinitialiserHistorique(obtenirConversationId(message));
@@ -684,6 +710,7 @@ async function traiterCommande(jid, texte, message) {
 }
 
 async function traiterMessage(message) {
+  lastActivityAt = Date.now();
   if (!message?.message || estMessageDeMoi(message)) return;
   const jid = obtenirJid(message);
   if (!jid || jid === 'status@broadcast') return;
@@ -761,8 +788,55 @@ async function traiterMessage(message) {
 }
 
 async function envoyerAuGroupe(texte) {
-  if (!WHATSAPP_GROUP_ID || !sock || !whatsappConnected) return;
-  try { await sock.sendMessage(WHATSAPP_GROUP_ID, { text: texte }); } catch {}
+  if (!WHATSAPP_GROUP_ID || !sock || !whatsappConnected) return false;
+  try {
+    await sock.sendMessage(WHATSAPP_GROUP_ID, { text: texte });
+    lastActivityAt = Date.now();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function planifierReconnexion(delaiMs = 5000, raison = 'déconnexion') {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectAttempts += 1;
+  const backoff = Math.min(delaiMs * Math.min(reconnectAttempts, 6), 60000);
+  console.log(`🔄 Reconnexion ${BOT_NAME} prévue dans ${Math.round(backoff / 1000)}s (${raison}, tentative #${reconnectAttempts}).`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectToWhatsApp().catch(() => {});
+  }, backoff);
+}
+
+async function fermerSocketProprement() {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners('creds.update');
+    sock.ev.removeAllListeners('connection.update');
+    sock.ev.removeAllListeners('messages.upsert');
+    if (typeof sock.end === 'function') sock.end(undefined);
+  } catch {}
+  sock = null;
+}
+
+function demarrerSurveillanceConnexion() {
+  setInterval(async () => {
+    try {
+      const socketOuvert = Boolean(sock?.user?.id) && whatsappConnected;
+      if (!socketOuvert && !connexionEnCours && !reconnectTimer) {
+        planifierReconnexion(4000, 'watchdog déconnecté');
+        return;
+      }
+
+      if (socketOuvert && Date.now() - lastActivityAt > STALE_CONNECTION_MS && sock?.ws?.readyState !== 1) {
+        whatsappConnected = false;
+        planifierReconnexion(3000, 'socket inactif');
+      }
+    } catch (err) {
+      console.error('Erreur watchdog connexion :', err.message);
+    }
+  }, WATCHDOG_INTERVAL_MS);
 }
 
 function configurerCron() {
@@ -803,13 +877,16 @@ async function connectToWhatsApp() {
   connexionEnCours = true;
   const generation = ++connectionGeneration;
   try {
+    await fermerSocketProprement();
     const { state, saveCreds } = await useFirebaseAuthState();
     const { version } = await fetchLatestBaileysVersion();
     sock = makeWASocket({
       version,
       auth: state,
       logger: pino({ level: 'silent' }),
-      browser: [BOT_NAME, 'Chrome', '1.0.0']
+      browser: [BOT_NAME, 'Chrome', '1.0.0'],
+      keepAliveIntervalMs: 25000,
+      retryRequestDelayMs: 2000
     });
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', async update => {
@@ -822,6 +899,8 @@ async function connectToWhatsApp() {
       }
       if (connection === 'open') {
         whatsappConnected = true;
+        reconnectAttempts = 0;
+        lastActivityAt = Date.now();
         qrDataURL = null;
         latestQR = null;
         console.log(`✅ ${BOT_NAME} connecté.`);
@@ -831,8 +910,10 @@ async function connectToWhatsApp() {
         const statusCode = (update.lastDisconnect?.error instanceof Boom)
           ? update.lastDisconnect.error.output?.statusCode
           : null;
-        if (statusCode !== DisconnectReason.loggedOut) {
-          setTimeout(() => connectToWhatsApp(), 5000);
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.log('⚠️ Session déconnectée depuis WhatsApp (loggedOut).');
+        } else {
+          planifierReconnexion(5000, `fermeture (${statusCode || 'réseau'})`);
         }
       }
     });
@@ -841,11 +922,21 @@ async function connectToWhatsApp() {
       for (const message of event.messages || []) traiterMessage(message).catch(() => {});
     });
   } catch {
-    setTimeout(() => connectToWhatsApp(), 10000);
+    planifierReconnexion(10000, 'erreur initialisation');
   } finally {
     connexionEnCours = false;
   }
 }
+
+process.on('uncaughtException', (err) => {
+  console.error('❌ Exception non interceptée :', err.message);
+  whatsappConnected = false;
+  planifierReconnexion(5000, 'uncaughtException');
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('❌ Promesse rejetée non gérée :', reason);
+});
 
 const app = express();
 app.get('/', (req, res) => {
@@ -853,11 +944,17 @@ app.get('/', (req, res) => {
   if (!qrDataURL) return res.send(`<h2>⏳ Chargement QR... rafraîchis</h2>`);
   res.send(`<h2>Scanne ce QR :</h2><img src="${qrDataURL}" style="width:280px"/>`);
 });
-app.get('/health', (req, res) => res.json({ status: 'ok', whatsapp: whatsappConnected, time: obtenirDateAbidjan() }));
+app.get('/health', (req, res) => res.json({
+  status: 'ok',
+  whatsapp: whatsappConnected,
+  reconnectAttempts,
+  time: obtenirDateAbidjan()
+}));
 
 async function demarrer() {
   app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Serveur ${BOT_NAME} sur ${PORT}`));
   configurerCron();
+  demarrerSurveillanceConnexion();
   await connectToWhatsApp();
 }
 demarrer();
