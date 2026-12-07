@@ -909,6 +909,11 @@ process.on('uncaughtException', (err) => {
 });
 
 process.on('unhandledRejection', (reason) => {
+  const messageErreur = reason instanceof Error ? reason.message : String(reason || '');
+  if (messageErreur.includes('Unsupported state or unable to authenticate data')) {
+    console.warn('⚠️ Trame WhatsApp ignorée (authentification/déchiffrement impossible).');
+    return;
+  }
   console.error('❌ Promesse rejetée non gérée :', reason);
 });
 
