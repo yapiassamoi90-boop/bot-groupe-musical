@@ -182,8 +182,13 @@ function obtenirTexteMessage(message) {
   ).trim();
 }
 
+function extraireCommande(texte = '') {
+  const match = String(texte).trim().match(/!\s*(aide|help|id|status|etat|resetia|programme|cotisation|cotisations|c|setprogramme|retard|impayes|statut|bilan|medit)\b/i);
+  return match ? `!${match[1].toLowerCase()}` : null;
+}
+
 function estCommande(texte = '') {
-  return /^!(aide|help|id|status|etat|resetia|programme|cotisation|cotisations|c|setprogramme|retard|impayes|statut|bilan|medit)\b/i.test(texte.trim());
+  return Boolean(extraireCommande(texte));
 }
 
 function estMessageDeMoi(message) { return message?.key?.fromMe === true; }
@@ -658,7 +663,7 @@ function getEtatConnexionReport() {
 let texteProgrammeMois = `⛪ *ÉGLISE DES ASSEMBLÉES DE DIEU ABOBO BELLEVILLE - TEMPLE LA RESTAURATION DIVINE*\n\n📅 *PROGRAMME NOVEMBRE ET DÉCEMBRE*\n\n🔴 *NOVEMBRE*\n• *01/11/26* : Adoration: Anne | Célébration: Nancy\n• *08/11/26* : Adoration: Joanne | Célébration: Mme M'Bro\n• *15/11/26* : Adoration: Nancy | Célébration: Anne\n• *22/11/26* : Adoration: Berenice | Célébration: Mme Diallo\n• *29/11/26* : Adoration: Mme M'Bro | Célébration: Marie Ange\n\n🟢 *DÉCEMBRE*\n• *06/12/26* : Adoration: Mme Diallo | Célébration: Berenice\n• *13/12/26* : Adoration: Nancy | Célébration: Joanne\n• *20/12/26* : Adoration: Marie Ange | Célébration: Mme Diallo\n• *27/12/26* : Adoration: Joanne | Célébration: Anne`;
 
 async function traiterCommande(jid, texte, message) {
-  const commande = texte.trim().split(/\s+/)[0].toLowerCase();
+  const commande = extraireCommande(texte) || texte.trim().split(/\s+/)[0].toLowerCase();
   switch (commande) {
     case '!aide':
     case '!help':
@@ -719,6 +724,12 @@ async function traiterMessage(message) {
   const groupe = estMessageDeGroupe(message);
   const audio = estMessageAudio(message);
   const mention = estMentionBot(texte, message);
+
+  // Toute commande avec "!" s'exécute immédiatement (même dans le groupe sans mentionner le bot)
+  if (!audio && texte && estCommande(texte)) {
+    await traiterCommande(jid, texte, message);
+    return;
+  }
 
   // En groupe : si le message écrit ne mentionne pas le bot, il reste inactif
   if (groupe && !audio && !mention) {
